@@ -19,6 +19,15 @@ def fail_shell(*args, **kwargs):
 
 utils.run_shell = fail_shell
 from bypy import deps, main
+from bypy.download_sources import read_deps
+
+def download_buildable_sources():
+    # The upstream downloader also fetches macOS-only inputs (including a
+    # CMake archive from an expired TLS endpoint). They are unused on Linux.
+    for dependency in read_deps(True):
+        dependency.ensure_downloaded()
+
+deps.ensure_downloaded = download_buildable_sources
 
 parser = argparse.ArgumentParser()
 sub = parser.add_subparsers(dest='action', required=True)
