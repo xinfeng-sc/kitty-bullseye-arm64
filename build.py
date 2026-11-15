@@ -11,6 +11,7 @@ from bypy import constants, utils
 
 # Upstream uses os.cpu_count(), which may exceed the runner's memory budget.
 constants.MAKEOPTS = '-j4'
+utils.MAKEOPTS = '-j4'
 constants.in_chroot.ans = True
 
 def fail_shell(*args, **kwargs):

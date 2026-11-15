@@ -20,6 +20,9 @@ jobs:
           git clone https://github.com/kovidgoyal/bypy.git bypy-upstream
           git -C bypy-upstream checkout 3eaa9a0a425dbad0899e34e6d35a0d57fd5aa4f2
           mkdir -p state/pkg state/dist state/t sources output
+          mkdir -p upstream/fonts
+          curl -fL --retry 5 https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/NerdFontsSymbolsOnly.tar.xz -o /tmp/nerd-fonts.tar.xz
+          tar -xJf /tmp/nerd-fonts.tar.xz -C upstream/fonts SymbolsNerdFontMono-Regular.ttf
       - uses: actions/cache@v4
         with:
           path: |
