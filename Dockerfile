@@ -22,4 +22,5 @@ RUN python3.12 -m pip install --no-cache-dir \
 RUN curl -fL --retry 5 https://go.dev/dl/go1.26.11.linux-arm64.tar.gz -o /tmp/go.tar.gz \
     && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 BYPY_ARCH=linux-arm64
+RUN apt-get install -y --no-install-recommends gperf
 WORKDIR /src

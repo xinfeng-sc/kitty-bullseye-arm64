@@ -2,7 +2,10 @@
 import argparse
 import os
 import pathlib
+import socket
 import sys
+
+socket.setdefaulttimeout(90)
 
 for directory in ('/sw/t', '/sw/pkg', '/sw/dist', '/sources'):
     pathlib.Path(directory).mkdir(parents=True, exist_ok=True)
