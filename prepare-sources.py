@@ -8,11 +8,12 @@ import hashlib
 import json
 import pathlib
 import subprocess
-import tarfile
 import tempfile
 
 manifest = pathlib.Path('/src/bypy/sources.json')
 data = json.loads(manifest.read_text())
+zlib = next(dep for dep in data if dep['name'].startswith('zlib '))
+zlib['unix']['urls'] = ['https://github.com/madler/zlib/releases/download/v{version}/{filename}']
 slang = next(dep for dep in data if dep['name'].startswith('slang '))
 assert slang['name'] == 'slang 2026.14.1'
 commit = '7c58a326b1f3812411a204b19cb01e323d8f6010'

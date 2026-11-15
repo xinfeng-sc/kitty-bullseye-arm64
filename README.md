@@ -6,6 +6,10 @@ No prebuilt kitty dependency bundles are used. The build pins the bypy commit.
 
 The upstream dependency recipes and frozen-bundle layout are retained. A small
 driver calls bypy inside Docker instead of launching its Ubuntu VM/chroot.
+Slang's recursive Git checkout is pinned and repacked with normalized timestamps;
+its Git commit, submodules and generated archive checksum accompany the package.
+zlib uses the matching official GitHub release asset because zlib.net removed
+the original archive URL. The upstream zlib SHA256 is preserved.
 
 The clean Bullseye verification step checks all ELF architectures and imported
 glibc versions, resolves shared-library versions, exercises Python imports, and
