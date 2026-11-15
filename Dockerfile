@@ -23,4 +23,9 @@ RUN curl -fL --retry 5 https://go.dev/dl/go1.26.11.linux-arm64.tar.gz -o /tmp/go
     && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8 BYPY_ARCH=linux-arm64
 RUN apt-get install -y --no-install-recommends gperf
+RUN curl -fL --retry 5 https://ftp.gnu.org/gnu/libtool/libtool-2.4.7.tar.xz -o /tmp/libtool.tar.xz \
+    && mkdir /tmp/build-libtool && tar -xJf /tmp/libtool.tar.xz -C /tmp/build-libtool --strip-components=1 \
+    && cd /tmp/build-libtool && ./configure --prefix=/usr/local \
+    && make -j4 && make install && rm -rf /tmp/build-libtool /tmp/libtool.tar.xz
+ENV ACLOCAL_PATH=/usr/local/share/aclocal
 WORKDIR /src
