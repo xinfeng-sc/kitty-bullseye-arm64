@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+sed -i 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' /etc/apt/sources.list
+printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99bullseye-archive
 apt-get update
 apt-get install -y --no-install-recommends python3 binutils xz-utils \
     libfontconfig1 libdbus-1-3 libgl1 libegl1 libx11-xcb1 libxcb-xkb1 \

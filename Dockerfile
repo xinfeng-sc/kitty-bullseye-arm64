@@ -1,5 +1,7 @@
 FROM debian:bullseye
 ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' /etc/apt/sources.list \
+    && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99bullseye-archive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates curl git xz-utils zstd unzip \
     autoconf automake libtool gettext bison flex pkg-config nasm chrpath patchelf \
