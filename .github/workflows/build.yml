@@ -43,6 +43,10 @@ jobs:
           docker run --rm \
             -v "$PWD/upstream:/src" -v "$PWD/bypy-upstream:/bypy" \
             -v "$PWD/state:/sw" -v "$PWD/sources:/sources" -v "$PWD:/pipeline" \
+            kitty-bullseye-builder:local python3.12 /pipeline/prepare-sources.py
+          docker run --rm \
+            -v "$PWD/upstream:/src" -v "$PWD/bypy-upstream:/bypy" \
+            -v "$PWD/state:/sw" -v "$PWD/sources:/sources" -v "$PWD:/pipeline" \
             kitty-bullseye-builder:local python3.12 /pipeline/build.py dependencies
       - name: Build and test the frozen package
         run: |
