@@ -22,3 +22,27 @@ Upstream source and licenses: https://github.com/kovidgoyal/kitty/tree/v0.50.0
 
 Dependency source URLs and checksums: `bypy/sources.json` in that source tree.
 Build recipes: https://github.com/kovidgoyal/bypy/tree/3eaa9a0a425dbad0899e34e6d35a0d57fd5aa4f2
+
+## Install a verified release
+
+Download `kitty-0.50.0-bullseye-arm64.txz` and `SHA256SUMS` from this repository's
+Releases page. In the download directory:
+
+```sh
+sha256sum -c SHA256SUMS
+mkdir -p "$HOME/.local/kitty-bullseye.app"
+tar -xJf kitty-0.50.0-bullseye-arm64.txz -C "$HOME/.local/kitty-bullseye.app"
+"$HOME/.local/kitty-bullseye.app/bin/kitty" --version
+"$HOME/.local/kitty-bullseye.app/bin/kitty"
+```
+
+The target must be a Debian 11 ARM64 graphical system with its normal X11 or
+Wayland, OpenGL/EGL, fontconfig and D-Bus libraries installed. No system glibc
+upgrade is required. The bundle includes its own Python and major dependencies.
+
+## Rebuild
+
+Run the `Bullseye ARM64` workflow manually or push to `main`. It uses only the
+standard ARM64 runner. All source and dependency caches are specific to this
+Bullseye build. The output directory contains the ABI report and source manifest
+as well as the verified archive and checksum when verification succeeds.
