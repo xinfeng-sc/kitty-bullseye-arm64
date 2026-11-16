@@ -17,12 +17,19 @@ jobs:
       - name: Checkout pinned upstream sources
         run: |
           git clone --depth 1 --branch v0.50.0 https://github.com/kovidgoyal/kitty.git upstream
+          test "$(git -C upstream rev-parse HEAD)" = bb1aca6f279f1a5cfa3edd765a71650fe91b6472
           git clone https://github.com/kovidgoyal/bypy.git bypy-upstream
           git -C bypy-upstream checkout 3eaa9a0a425dbad0899e34e6d35a0d57fd5aa4f2
           mkdir -p state/pkg state/dist state/t sources output
           mkdir -p upstream/fonts
           curl -fL --retry 5 https://github.com/ryanoasis/nerd-fonts/releases/download/v3.4.0/NerdFontsSymbolsOnly.tar.xz -o /tmp/nerd-fonts.tar.xz
           tar -xJf /tmp/nerd-fonts.tar.xz -C upstream/fonts SymbolsNerdFontMono-Regular.ttf
+          # frozen packaging expects pre-generated docs, as in upstream's
+          # release source tarball. Runtime binaries are still built here.
+          curl -fL --retry 5 https://github.com/kovidgoyal/kitty/releases/download/v0.50.0/kitty-0.50.0.tar.xz -o /tmp/kitty-source.tar.xz
+          printf '%s  %s\n' 01f20d0b253af0a7e041394a501adc83483f2eee01faf607a933c028343ab71a /tmp/kitty-source.tar.xz | sha256sum -c -
+          tar -xJf /tmp/kitty-source.tar.xz --strip-components=1 -C upstream kitty-0.50.0/docs/_build
+          printf '%s\n' 'Kitty commit: bb1aca6f279f1a5cfa3edd765a71650fe91b6472' 'Documentation source: https://github.com/kovidgoyal/kitty/releases/download/v0.50.0/kitty-0.50.0.tar.xz' 'Documentation source SHA256: 01f20d0b253af0a7e041394a501adc83483f2eee01faf607a933c028343ab71a' > output/KITTY-SOURCE.txt
       - uses: actions/cache@v4
         with:
           path: |

@@ -10,6 +10,10 @@ Slang's recursive Git checkout is pinned and repacked with normalized timestamps
 its Git commit, submodules and generated archive checksum accompany the package.
 zlib uses the matching official GitHub release asset because zlib.net removed
 the original archive URL. The upstream zlib SHA256 is preserved.
+Pre-generated HTML and man-page documentation comes from the checksum-verified
+official v0.50.0 source release. This avoids a circular dependency on kitten
+while packaging the frozen application. The executable programs and all runtime
+libraries are built from source against Bullseye.
 
 The clean Bullseye verification step checks all ELF architectures and imported
 glibc versions, resolves shared-library versions, exercises Python imports, and
