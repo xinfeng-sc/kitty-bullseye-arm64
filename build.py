@@ -1,5 +1,6 @@
 """Run upstream bypy inside our container, without its Ubuntu VM wrapper."""
 import argparse
+import difflib
 import os
 import pathlib
 import socket
@@ -42,6 +43,20 @@ os.chdir('/src')
 if args.action == 'dependencies':
     deps.main(args)
 else:
+    # Preserve loader aliases when upstream copies a versioned library file.
+    # SQLite 3.54's copied .so.0 has the unversioned SONAME libsqlite3.so.
+    bundle_source = pathlib.Path('/src/bypy/linux/__main__.py')
+    original = bundle_source.read_text()
+    helper = pathlib.Path('/pipeline/soname-links.py').read_text()
+    assert original.count('    copy_libs(env)\n') == 1
+    assert original.count('def add_ca_certs(') == 1
+    patched = original.replace('def add_ca_certs(', helper + 'def add_ca_certs(', 1)
+    patched = patched.replace('    copy_libs(env)\n', '    copy_libs(env)\n    ensure_soname_links(env)\n', 1)
+    bundle_source.write_text(patched)
+    pathlib.Path('/pipeline/output/BUNDLING-PATCH.diff').write_text(''.join(difflib.unified_diff(
+        original.splitlines(True), patched.splitlines(True),
+        fromfile='a/bypy/linux/__main__.py', tofile='b/bypy/linux/__main__.py',
+    )))
     # A minimal OCI image has no machine-id, unlike the target desktop OS.
     # Give this disposable test container its own identity; it is never bundled.
     machine_id = pathlib.Path('/etc/machine-id')

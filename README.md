@@ -14,6 +14,8 @@ Pre-generated HTML and man-page documentation comes from the checksum-verified
 official v0.50.0 source release. This avoids a circular dependency on kitten
 while packaging the frozen application. The executable programs and all runtime
 libraries are built from source against Bullseye.
+The bundler also preserves ELF SONAME symlinks, including SQLite 3.54's
+`libsqlite3.so` loader name. The exact packaging patch accompanies the artifact.
 
 The clean Bullseye verification step checks all ELF architectures and imported
 glibc versions, resolves shared-library versions, exercises Python imports, and
