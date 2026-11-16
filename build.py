@@ -4,6 +4,7 @@ import os
 import pathlib
 import socket
 import sys
+import uuid
 
 socket.setdefaulttimeout(90)
 
@@ -41,4 +42,9 @@ os.chdir('/src')
 if args.action == 'dependencies':
     deps.main(args)
 else:
+    # A minimal OCI image has no machine-id, unlike the target desktop OS.
+    # Give this disposable test container its own identity; it is never bundled.
+    machine_id = pathlib.Path('/etc/machine-id')
+    if not machine_id.exists() or not machine_id.read_text().strip():
+        machine_id.write_text(uuid.uuid4().hex + '\n')
     main.build_program(args)
