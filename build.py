@@ -44,7 +44,7 @@ if args.action == 'dependencies':
     deps.main(args)
 else:
     # Preserve loader aliases when upstream copies a versioned library file.
-    # SQLite 3.54's copied .so.0 has the unversioned SONAME libsqlite3.so.
+    # SQLite 3.54's copied .so.0 has no SONAME; its consumer needs libsqlite3.so.
     bundle_source = pathlib.Path('/src/bypy/linux/__main__.py')
     original = bundle_source.read_text()
     helper = pathlib.Path('/pipeline/soname-links.py').read_text()
