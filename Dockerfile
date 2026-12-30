@@ -4,7 +4,7 @@ RUN sed -i 's|http://deb.debian.org/debian-security|http://archive.debian.org/de
     && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99bullseye-archive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ca-certificates curl git xz-utils zstd unzip \
-    autoconf automake libtool gettext bison flex pkg-config nasm chrpath patchelf \
+    autoconf automake libtool gettext bison flex pkg-config nasm chrpath patchelf patch \
     python3 python3-pip libssl-dev zlib1g-dev libbz2-dev libffi-dev liblzma-dev \
     libsqlite3-dev libncurses-dev libreadline-dev uuid-dev libmount-dev \
     libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev libgl1-mesa-dev \
@@ -28,4 +28,6 @@ RUN curl -fL --retry 5 https://ftp.gnu.org/gnu/libtool/libtool-2.4.7.tar.xz -o /
     && cd /tmp/build-libtool && ./configure --prefix=/usr/local \
     && make -j4 && make install && rm -rf /tmp/build-libtool /tmp/libtool.tar.xz
 ENV ACLOCAL_PATH=/usr/local/share/aclocal
+RUN mkdir -p /pipeline
+COPY fcitx4-0.50-full.patch /pipeline/
 WORKDIR /src
