@@ -1,0 +1,859 @@
+diff --git a/glfw/fcitx_glfw.c b/glfw/fcitx_glfw.c
+new file mode 100644
+index 0000000..0e741ee
+--- /dev/null
++++ b/glfw/fcitx_glfw.c
+@@ -0,0 +1,323 @@
++// License: GPLv3
++
++#include "internal.h"
++
++#include <X11/XKBlib.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define FCITX_SERVICE "org.freedesktop.portal.Fcitx"
++#define FCITX_IM_INTERFACE "org.fcitx.Fcitx.InputMethod1"
++#define FCITX_IC_INTERFACE "org.fcitx.Fcitx.InputContext1"
++#define FCITX_SIGNALS "type='signal',sender='" FCITX_SERVICE "',interface='" FCITX_IC_INTERFACE "'"
++#define FCITX_OWNER_CHANGES "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" FCITX_SERVICE "'"
++
++static DBusConnection *bus;
++
++static void
++send_ime_text(_GLFWwindow *window, GLFWIMEState state, const char *text, int cursor) {
++    GLFWkeyevent ev = {
++        .action = GLFW_PRESS,
++        .ime_state = state,
++        .text = text,
++        .has_ime_cursor = cursor >= 0,
++        .ime_cursor = cursor >= 0 ? (uint32_t)cursor : 0,
++    };
++    _glfwInputKeyboard(window, &ev);
++}
++
++static void
++send_preedit(_GLFWwindow *window, DBusMessage *message) {
++    if (!dbus_message_has_signature(message, "a(si)i")) return;
++    DBusMessageIter args, segments, segment;
++    dbus_message_iter_init(message, &args);
++    dbus_message_iter_recurse(&args, &segments);
++    size_t bytes = 0;
++    for (; dbus_message_iter_get_arg_type(&segments) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&segments)) {
++        const char *part;
++        dbus_message_iter_recurse(&segments, &segment);
++        dbus_message_iter_get_basic(&segment, &part);
++        bytes += strlen(part);
++    }
++    char *text = malloc(bytes + 1);
++    if (!text) return;
++    char *end = text;
++    dbus_message_iter_recurse(&args, &segments);
++    for (; dbus_message_iter_get_arg_type(&segments) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&segments)) {
++        const char *part;
++        dbus_message_iter_recurse(&segments, &segment);
++        dbus_message_iter_get_basic(&segment, &part);
++        const size_t len = strlen(part);
++        memcpy(end, part, len);
++        end += len;
++    }
++    *end = 0;
++
++    int32_t byte_offset;
++    dbus_message_iter_next(&args);
++    dbus_message_iter_get_basic(&args, &byte_offset);
++    int cursor = -1;
++    if (byte_offset >= 0 && (size_t)byte_offset <= bytes) {
++        // Fcitx reports a UTF-8 byte offset. GLFW uses Unicode code points.
++        cursor = 0;
++        for (int32_t i = 0; i < byte_offset; i++) {
++            if (((unsigned char)text[i] & 0xc0) != 0x80) cursor++;
++        }
++    }
++    send_ime_text(window, GLFW_IME_PREEDIT_CHANGED, text, cursor);
++    free(text);
++}
++
++static void
++clear_context(_GLFWwindow *window) {
++    free(window->x11.fcitx.path);
++    free(window->x11.fcitx.owner);
++    memset(&window->x11.fcitx, 0, sizeof(window->x11.fcitx));
++}
++
++static bool
++create_context(_GLFWwindow *window) {
++    if (window->x11.fcitx.path) return true;
++    RAII_MSG(request, dbus_message_new_method_call(FCITX_SERVICE, "/org/freedesktop/portal/inputmethod", FCITX_IM_INTERFACE, "CreateInputContext"));
++    if (!request) return false;
++    dbus_message_set_auto_start(request, FALSE);
++    DBusMessageIter args, properties, property;
++    const char *properties_list[][2] = {{"program", "kitty"}, {"display", "x11:"}};
++    dbus_message_iter_init_append(request, &args);
++    if (!dbus_message_iter_open_container(&args, DBUS_TYPE_ARRAY, "(ss)", &properties)) return false;
++    for (size_t i = 0; i < arraysz(properties_list); i++) {
++        if (!dbus_message_iter_open_container(&properties, DBUS_TYPE_STRUCT, NULL, &property) ||
++            !dbus_message_iter_append_basic(&property, DBUS_TYPE_STRING, &properties_list[i][0]) ||
++            !dbus_message_iter_append_basic(&property, DBUS_TYPE_STRING, &properties_list[i][1]) || !dbus_message_iter_close_container(&properties, &property))
++            return false;
++    }
++    if (!dbus_message_iter_close_container(&args, &properties)) return false;
++
++    RAII_MSG(reply, dbus_connection_send_with_reply_and_block(bus, request, 500, NULL));
++    if (!reply || !dbus_message_has_signature(reply, "oay")) return false;
++    const char *owner = dbus_message_get_sender(reply), *path;
++    if (!owner) return false;
++    dbus_message_iter_init(reply, &args);
++    dbus_message_iter_get_basic(&args, &path);
++    window->x11.fcitx.path = _glfw_strdup(path);
++    window->x11.fcitx.owner = _glfw_strdup(owner);
++
++    // Enable formatted preedit and let Fcitx draw the candidate window.
++    const uint64_t capabilities = (1u << 1) | (1u << 4);
++    if (window->x11.fcitx.path && window->x11.fcitx.owner &&
++        glfw_dbus_call_method_no_reply(bus, owner, path, FCITX_IC_INTERFACE, "SetCapability", DBUS_TYPE_UINT64, &capabilities, DBUS_TYPE_INVALID)) {
++        return true;
++    }
++    glfw_dbus_call_method_no_reply(bus, owner, path, FCITX_IC_INTERFACE, "DestroyIC", DBUS_TYPE_INVALID);
++    clear_context(window);
++    return false;
++}
++
++static void
++set_focus(_GLFWwindow *window, bool focused) {
++    if (focused && (!_glfwPlatformWindowFocused(window) || !create_context(window))) return;
++    if (!window->x11.fcitx.path) return;
++    glfw_dbus_call_method_no_reply(
++        bus, window->x11.fcitx.owner, window->x11.fcitx.path, FCITX_IC_INTERFACE, focused ? "FocusIn" : "FocusOut", DBUS_TYPE_INVALID);
++    window->x11.fcitx.cursor_valid = false;
++}
++
++static unsigned int
++forwarded_key_modifiers(uint32_t state) {
++    // Fcitx can add virtual modifier bits when forwarding a key.
++    unsigned int mods = glfw_x11_modifiers(state);
++    if (state & (1u << 26)) mods |= GLFW_MOD_SUPER;
++    if (state & (Mod3Mask | (1u << 27))) mods |= GLFW_MOD_HYPER;
++    if (state & (1u << 28)) mods |= GLFW_MOD_META;
++    return _glfwApplyModifierRemap(mods);
++}
++
++static DBusHandlerResult
++handle_signal(DBusConnection *connection UNUSED, DBusMessage *message, void *data UNUSED) {
++    if (dbus_message_is_signal(message, DBUS_INTERFACE_DBUS, "NameOwnerChanged") && dbus_message_has_sender(message, DBUS_SERVICE_DBUS)) {
++        const char *name, *previous_owner, *new_owner;
++        if (dbus_message_get_args(message, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &previous_owner, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID) &&
++            strcmp(name, FCITX_SERVICE) == 0) {
++            for (_GLFWwindow *window = _glfw.windowListHead; window;) {
++                if (window->x11.fcitx.owner && strcmp(window->x11.fcitx.owner, previous_owner) == 0) {
++                    clear_context(window);
++                    send_ime_text(window, GLFW_IME_PREEDIT_CHANGED, "", -1);
++                    // The keyboard callback can close or create windows.
++                    window = _glfw.windowListHead;
++                } else window = window->next;
++            }
++            _GLFWwindow *focused = _glfwFocusedWindow();
++            if (*new_owner && focused) set_focus(focused, true);
++        }
++        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++    }
++
++    const int signal = glfw_dbus_match_signal(message, FCITX_IC_INTERFACE, "CommitString", "UpdateFormattedPreedit", "ForwardKey", NULL);
++    if (signal < 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++    for (_GLFWwindow *window = _glfw.windowListHead; window; window = window->next) {
++        // Fcitx 4 broadcasts these signals, including commits sent on focus loss.
++        if (!window->x11.fcitx.path || !dbus_message_has_path(message, window->x11.fcitx.path) || !dbus_message_has_sender(message, window->x11.fcitx.owner))
++            continue;
++        switch (signal) {
++            case 0: {
++                const char *text;
++                if (dbus_message_get_args(message, NULL, DBUS_TYPE_STRING, &text, DBUS_TYPE_INVALID)) { send_ime_text(window, GLFW_IME_COMMIT_TEXT, text, -1); }
++                break;
++            }
++            case 1: send_preedit(window, message); break;
++            case 2: {
++                uint32_t sym, state;
++                dbus_bool_t released;
++                if (dbus_message_get_args(message, NULL, DBUS_TYPE_UINT32, &sym, DBUS_TYPE_UINT32, &state, DBUS_TYPE_BOOLEAN, &released, DBUS_TYPE_INVALID)) {
++                    glfw_xkb_forward_fcitx_key(window, sym, forwarded_key_modifiers(state), released ? GLFW_RELEASE : GLFW_PRESS);
++                }
++                break;
++            }
++        }
++        return DBUS_HANDLER_RESULT_HANDLED;
++    }
++    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
++}
++
++void
++glfw_fcitx_init(void) {
++    const char *module = getenv("GLFW_IM_MODULE");
++    const char *modifiers = getenv("XMODIFIERS");
++    const bool enabled = (module && *module) ? strcmp(module, "fcitx") == 0 : (modifiers && strcmp(modifiers, "@im=fcitx") == 0);
++    if (!enabled) return;
++    bus = glfw_dbus_session_bus();
++    if (!bus) return;
++    if (!dbus_connection_add_filter(bus, handle_signal, NULL, NULL)) {
++        bus = NULL;
++        return;
++    }
++    dbus_bus_add_match(bus, FCITX_SIGNALS, NULL);
++    dbus_bus_add_match(bus, FCITX_OWNER_CHANGES, NULL);
++}
++
++void
++glfw_fcitx_terminate(void) {
++    if (!bus) return;
++    dbus_bus_remove_match(bus, FCITX_OWNER_CHANGES, NULL);
++    dbus_bus_remove_match(bus, FCITX_SIGNALS, NULL);
++    dbus_connection_remove_filter(bus, handle_signal, NULL);
++    bus = NULL;
++}
++
++void
++glfw_fcitx_destroy_context(_GLFWwindow *window) {
++    if (window->x11.fcitx.path) {
++        glfw_dbus_call_method_no_reply(bus, window->x11.fcitx.owner, window->x11.fcitx.path, FCITX_IC_INTERFACE, "DestroyIC", DBUS_TYPE_INVALID);
++        clear_context(window);
++    }
++}
++
++bool
++glfw_fcitx_update_ime_state(_GLFWwindow *window, const GLFWIMEUpdateEvent *ev) {
++    if (!bus) return false;
++    if (ev->type == GLFW_IME_UPDATE_FOCUS) {
++        if (ev->cancel_preedit && window->x11.fcitx.path) {
++            // A pane switch must cancel composition. Fcitx can commit on FocusOut,
++            // and signals from the old context must not reach the new pane.
++            glfw_dbus_call_method_no_reply(bus, window->x11.fcitx.owner, window->x11.fcitx.path, FCITX_IC_INTERFACE, "Reset", DBUS_TYPE_INVALID);
++            glfw_fcitx_destroy_context(window);
++        } else set_focus(window, ev->focused);
++    } else if (ev->type == GLFW_IME_UPDATE_CURSOR_POSITION && window->x11.fcitx.path) {
++        int x, y;
++        _glfwPlatformGetWindowPos(window, &x, &y);
++        const int32_t cursor[] = {x + ev->cursor.left, y + ev->cursor.top, ev->cursor.width, ev->cursor.height};
++        if (!window->x11.fcitx.cursor_valid || memcmp(window->x11.fcitx.cursor, cursor, sizeof(cursor)) != 0) {
++            if (glfw_dbus_call_method_no_reply(
++                    bus,
++                    window->x11.fcitx.owner,
++                    window->x11.fcitx.path,
++                    FCITX_IC_INTERFACE,
++                    "SetCursorRect",
++                    DBUS_TYPE_INT32,
++                    &cursor[0],
++                    DBUS_TYPE_INT32,
++                    &cursor[1],
++                    DBUS_TYPE_INT32,
++                    &cursor[2],
++                    DBUS_TYPE_INT32,
++                    &cursor[3],
++                    DBUS_TYPE_INVALID)) {
++                memcpy(window->x11.fcitx.cursor, cursor, sizeof(cursor));
++                window->x11.fcitx.cursor_valid = true;
++            }
++        }
++    }
++    return true;
++}
++
++typedef struct {
++    GLFWid window_id;
++    GLFWkeyevent event;
++    char text[64];
++} PendingKey;
++
++static void
++key_processed(DBusPendingCall *pending, void *data) {
++    RAII_MSG(reply, dbus_pending_call_steal_reply(pending));
++    if (!reply) return;
++    PendingKey *key = data;
++    if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_ERROR) {
++        // A timeout does not tell us whether Fcitx consumed this key.
++        if (!dbus_message_is_error(reply, DBUS_ERROR_NAME_HAS_NO_OWNER) && !dbus_message_is_error(reply, DBUS_ERROR_SERVICE_UNKNOWN) &&
++            !dbus_message_is_error(reply, DBUS_ERROR_UNKNOWN_OBJECT))
++            return;
++    } else {
++        dbus_bool_t handled;
++        if (!dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &handled, DBUS_TYPE_INVALID) || handled) return;
++    }
++    _GLFWwindow *window = _glfwWindowForId(key->window_id);
++    if (window) _glfwInputKeyboard(window, &key->event);
++}
++
++bool
++glfw_fcitx_process_key(_GLFWwindow *window, const GLFWkeyevent *ev, uint32_t state, uint32_t timestamp) {
++    if (!bus || !window->x11.fcitx.path) return false;
++    RAII_MSG(request, dbus_message_new_method_call(window->x11.fcitx.owner, window->x11.fcitx.path, FCITX_IC_INTERFACE, "ProcessKeyEvent"));
++    const uint32_t keycode = ev->native_key_id;
++    unsigned int consumed_modifiers;
++    KeySym keysym;
++    // Send native modifiers and a keysym from the same state to Fcitx. The
++    // saved GLFW event below retains kitty's remap_modifier for fallback.
++    if (!XkbLookupKeySym(_glfw.x11.display, (KeyCode)keycode, state, &consumed_modifiers, &keysym)) return false;
++    const uint32_t sym = (uint32_t)keysym;
++    const dbus_bool_t released = ev->action == GLFW_RELEASE;
++    if (!request || !dbus_message_append_args(
++                        request,
++                        DBUS_TYPE_UINT32,
++                        &sym,
++                        DBUS_TYPE_UINT32,
++                        &keycode,
++                        DBUS_TYPE_UINT32,
++                        &state,
++                        DBUS_TYPE_BOOLEAN,
++                        &released,
++                        DBUS_TYPE_UINT32,
++                        &timestamp,
++                        DBUS_TYPE_INVALID))
++        return false;
++    PendingKey *key = calloc(1, sizeof(*key));
++    if (!key) return false;
++    key->window_id = window->id;
++    key->event = *ev;
++    if (ev->text) {
++        snprintf(key->text, sizeof(key->text), "%s", ev->text);
++        key->event.text = key->text;
++    }
++    DBusPendingCall *pending = NULL;
++    if (!dbus_connection_send_with_reply(bus, request, &pending, 3000) || !pending) {
++        free(key);
++        return false;
++    }
++    const bool queued = dbus_pending_call_set_notify(pending, key_processed, key, free);
++    if (!queued) {
++        dbus_pending_call_cancel(pending);
++        free(key);
++    }
++    dbus_pending_call_unref(pending);
++    return queued;
++}
+diff --git a/glfw/glfw3.h b/glfw/glfw3.h
+index 6a10167..f85f8f6 100644
+--- a/glfw/glfw3.h
++++ b/glfw/glfw3.h
+@@ -1344,6 +1344,7 @@ typedef struct GLFWIMEUpdateEvent {
+     GLFWIMEUpdateType type;
+     const char *before_text, *at_text, *after_text;
+     bool focused;
++    bool cancel_preedit;
+     struct {
+         int left, top, width, height;
+     } cursor;
+diff --git a/glfw/source-info.json b/glfw/source-info.json
+index da95407..e96bd2d 100644
+--- a/glfw/source-info.json
++++ b/glfw/source-info.json
+@@ -168,6 +168,7 @@
+       "x11_init.c",
+       "x11_monitor.c",
+       "x11_window.c",
++      "fcitx_glfw.c",
+       "xkb_glfw.c",
+       "dbus_glfw.c",
+       "ibus_glfw.c",
+diff --git a/glfw/x11_init.c b/glfw/x11_init.c
+index 554fb1e..29578e4 100644
+--- a/glfw/x11_init.c
++++ b/glfw/x11_init.c
+@@ -734,6 +734,7 @@ _glfwPlatformInit(bool *supports_window_occlusion) {
+ 
+     if (!initExtensions()) return false;
+ 
++    glfw_fcitx_init();
+     _glfw.x11.helperWindowHandle = createHelperWindow();
+     _glfw.x11.hiddenCursorHandle = createHiddenCursor();
+ 
+@@ -757,6 +758,7 @@ _glfwPlatformTerminate(void) {
+     }
+ 
+     glfw_xkb_release(&_glfw.x11.xkb);
++    glfw_fcitx_terminate();
+     glfw_dbus_terminate(&_glfw.x11.dbus);
+     if (_glfw.x11.mime_atoms.array) {
+         for (size_t i = 0; i < _glfw.x11.mime_atoms.sz; i++) { free((void *)_glfw.x11.mime_atoms.array[i].mime); }
+diff --git a/glfw/x11_platform.h b/glfw/x11_platform.h
+index acdba81..9581049 100644
+--- a/glfw/x11_platform.h
++++ b/glfw/x11_platform.h
+@@ -206,6 +206,12 @@ typedef struct _GLFWwindowX11 {
+     Window handle;
+     Window parent;
+ 
++    struct {
++        char *path, *owner;
++        int32_t cursor[4];
++        bool cursor_valid;
++    } fcitx;
++
+     bool iconified;
+     bool maximized;
+ 
+@@ -568,3 +574,11 @@ void _glfwGetSystemContentScaleX11(float *xscale, float *yscale, bool bypass_cac
+ void _glfwPushSelectionToManagerX11(void);
+ void read_xi_scroll_devices(void);
+ void free_dnd_data(void);
++void glfw_fcitx_init(void);
++void glfw_fcitx_terminate(void);
++void glfw_fcitx_destroy_context(_GLFWwindow *window);
++bool glfw_fcitx_update_ime_state(_GLFWwindow *window, const GLFWIMEUpdateEvent *ev);
++bool glfw_fcitx_process_key(_GLFWwindow *window, const GLFWkeyevent *ev, uint32_t state, uint32_t timestamp);
++unsigned int glfw_x11_modifiers(unsigned int state);
++void glfw_xkb_handle_x11_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, const XKeyEvent *event, int action);
++void glfw_xkb_forward_fcitx_key(_GLFWwindow *window, uint32_t sym, unsigned int modifiers, int action);
+diff --git a/glfw/x11_window.c b/glfw/x11_window.c
+index 54f2016..92b85c1 100644
+--- a/glfw/x11_window.c
++++ b/glfw/x11_window.c
+@@ -205,9 +205,9 @@ isSelPropNewValueNotify(Display *display UNUSED, XEvent *event, XPointer pointer
+ 
+ // Translates an X event modifier state mask
+ //
+-static int
+-translateState(int state) {
+-    int mods = 0;
++unsigned int
++glfw_x11_modifiers(unsigned int state) {
++    unsigned int mods = 0;
+ 
+     /* Need some way to expose hyper and meta without xkbcommon-x11 */
+     if (state & ShiftMask) mods |= GLFW_MOD_SHIFT;
+@@ -217,10 +217,13 @@ translateState(int state) {
+     if (state & LockMask) mods |= GLFW_MOD_CAPS_LOCK;
+     if (state & Mod2Mask) mods |= GLFW_MOD_NUM_LOCK;
+ 
+-    // Only button/DND events reach here; key events get their modifiers from the
+-    // xkb state, which is remapped in glfw_xkb_update_modifiers(). Remap here too
+-    // so mouse_map and map agree on X11.
+-    return _glfwApplyModifierRemap(mods);
++    return mods;
++}
++
++static unsigned int
++translateState(unsigned int state) {
++    // Apply the same modifier remapping to pointer events as to XKB key events.
++    return _glfwApplyModifierRemap(glfw_x11_modifiers(state));
+ }
+ 
+ // Sends an EWMH or ICCCM event to the window manager
+@@ -1915,7 +1918,7 @@ processEvent(XEvent *event) {
+             UPDATE_KEYMAP_IF_NEEDED;
+             x11_cancel_momentum_scroll_timer();
+             glfw_cancel_momentum_scroll();
+-            glfw_xkb_handle_key_event(window, &_glfw.x11.xkb, event->xkey.keycode, GLFW_PRESS);
++            glfw_xkb_handle_x11_key_event(window, &_glfw.x11.xkb, &event->xkey, GLFW_PRESS);
+             return;
+         }
+ 
+@@ -1949,7 +1952,7 @@ processEvent(XEvent *event) {
+                 }
+             }
+ 
+-            glfw_xkb_handle_key_event(window, &_glfw.x11.xkb, event->xkey.keycode, GLFW_RELEASE);
++            glfw_xkb_handle_x11_key_event(window, &_glfw.x11.xkb, &event->xkey, GLFW_RELEASE);
+             return;
+         }
+ 
+@@ -2345,6 +2348,7 @@ _glfwPlatformCreateWindow(
+ 
+ void
+ _glfwPlatformDestroyWindow(_GLFWwindow *window) {
++    glfw_fcitx_destroy_context(window);
+     if (_glfw.x11.disabledCursorWindow == window) _glfw.x11.disabledCursorWindow = NULL;
+ 
+     if (window->monitor) releaseMonitor(window);
+@@ -3388,7 +3392,7 @@ _glfwPlatformCreateWindowSurface(VkInstance instance, _GLFWwindow *window, const
+ 
+ void
+ _glfwPlatformUpdateIMEState(_GLFWwindow *w, const GLFWIMEUpdateEvent *ev) {
+-    glfw_xkb_update_ime_state(w, &_glfw.x11.xkb, ev);
++    if (!glfw_fcitx_update_ime_state(w, ev)) glfw_xkb_update_ime_state(w, &_glfw.x11.xkb, ev);
+ }
+ 
+ int
+diff --git a/glfw/xkb_glfw.c b/glfw/xkb_glfw.c
+index dfed2f2..26626dd 100644
+--- a/glfw/xkb_glfw.c
++++ b/glfw/xkb_glfw.c
+@@ -1024,8 +1024,8 @@ is_switch_layout_key(xkb_keysym_t xkb_sym) {
+            xkb_sym == XKB_KEY_Mode_switch;
+ }
+ 
+-void
+-glfw_xkb_handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t xkb_keycode, int action) {
++static void
++handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t xkb_keycode, int action, uint32_t state UNUSED, uint32_t timestamp UNUSED) {
+     if (!xkb->keymap) return;
+     static char key_text[64] = {0};
+     const xkb_keysym_t *syms, *clean_syms, *default_syms;
+@@ -1120,6 +1120,9 @@ glfw_xkb_handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t
+     glfw_ev.key = glfw_sym;
+     glfw_ev.mods = sg->modifiers;
+     glfw_ev.text = key_text;
++#ifdef _GLFW_X11
++    if (glfw_fcitx_process_key(window, &glfw_ev, state, timestamp)) return;
++#endif
+     _GLFWIBUSKeyEvent ibus_ev;
+     ibus_ev.glfw_ev = glfw_ev;
+     ibus_ev.ibus_keycode = ibus_keycode;
+@@ -1136,3 +1139,26 @@ glfw_xkb_handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t
+         _glfwInputKeyboard(window, &glfw_ev);
+     }
+ }
++
++#ifdef _GLFW_X11
++void
++glfw_xkb_handle_x11_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, const XKeyEvent *event, int action) {
++    handle_key_event(window, xkb, event->keycode, action, event->state, (uint32_t)event->time);
++}
++
++void
++glfw_xkb_forward_fcitx_key(_GLFWwindow *window, uint32_t sym, unsigned int modifiers, int action) {
++    char text[8] = {0};
++    if (action != GLFW_RELEASE && !(modifiers & (GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER | GLFW_MOD_HYPER | GLFW_MOD_META))) {
++        xkb_keysym_to_utf8(sym, text, sizeof(text));
++        if ((unsigned char)text[0] < 32 || text[0] == 127) text[0] = 0;
++    }
++    GLFWkeyevent ev = {.key = glfw_key_for_sym(sym), .native_key = sym, .mods = modifiers, .action = action, .text = text};
++    _glfwInputKeyboard(window, &ev);
++}
++#else
++void
++glfw_xkb_handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t keycode, int action) {
++    handle_key_event(window, xkb, keycode, action, 0, 0);
++}
++#endif
+diff --git a/glfw/xkb_glfw.h b/glfw/xkb_glfw.h
+index 999429e..525896c 100644
+--- a/glfw/xkb_glfw.h
++++ b/glfw/xkb_glfw.h
+@@ -101,7 +101,9 @@ void glfw_xkb_update_modifiers(
+ bool glfw_xkb_should_repeat(_GLFWXKBData *xkb, xkb_keycode_t keycode);
+ const char *glfw_xkb_keysym_name(xkb_keysym_t sym);
+ xkb_keysym_t glfw_xkb_sym_for_key(uint32_t key);
++#ifndef _GLFW_X11
+ void glfw_xkb_handle_key_event(_GLFWwindow *window, _GLFWXKBData *xkb, xkb_keycode_t keycode, int action);
++#endif
+ int glfw_xkb_keysym_from_name(const char *name, bool case_sensitive);
+ void glfw_xkb_update_ime_state(_GLFWwindow *w, _GLFWXKBData *xkb, const GLFWIMEUpdateEvent *ev);
+ void glfw_xkb_key_from_ime(_GLFWIBUSKeyEvent *ev, bool handled_by_ime, bool failed);
+diff --git a/kitty/glfw-wrapper.h b/kitty/glfw-wrapper.h
+index 86849e5..9d9e54b 100644
+--- a/kitty/glfw-wrapper.h
++++ b/kitty/glfw-wrapper.h
+@@ -1084,6 +1084,7 @@ typedef struct GLFWIMEUpdateEvent {
+     GLFWIMEUpdateType type;
+     const char *before_text, *at_text, *after_text;
+     bool focused;
++    bool cancel_preedit;
+     struct {
+         int left, top, width, height;
+     } cursor;
+diff --git a/kitty/keys.c b/kitty/keys.c
+index 6a1846b..6a6f93f 100644
+--- a/kitty/keys.c
++++ b/kitty/keys.c
+@@ -141,7 +141,7 @@ active_window(void) {
+ void
+ update_ime_focus(OSWindow *osw, bool focused) {
+     if (!osw || !osw->handle) return;
+-    GLFWIMEUpdateEvent ev = {.focused = focused, .type = GLFW_IME_UPDATE_FOCUS};
++    GLFWIMEUpdateEvent ev = {.type = GLFW_IME_UPDATE_FOCUS, .focused = focused, .cancel_preedit = !focused};
+     glfwUpdateIMEState(osw->handle, &ev);
+ }
+ 
+diff --git a/kitty/state.c b/kitty/state.c
+index 2a070f8..bb3bd58 100644
+--- a/kitty/state.c
++++ b/kitty/state.c
+@@ -913,6 +913,7 @@ void
+ update_ime_state_in_os_window(OSWindow *osw, Window *window, int update_focus) {
+     OSWindow *orig = global_state.callback_os_window;
+     global_state.callback_os_window = osw;
++    if (update_focus < 0 && window->render_data.screen) { screen_update_overlay_text(window->render_data.screen, NULL); }
+     if (update_focus) update_ime_focus(osw, update_focus > 0);
+     if (update_focus >= 0 && window->render_data.screen) { update_ime_position(window, window->render_data.screen); }
+     global_state.callback_os_window = orig;
+diff --git a/kitty_tests/fcitx.py b/kitty_tests/fcitx.py
+new file mode 100644
+index 0000000..bd5abb3
+--- /dev/null
++++ b/kitty_tests/fcitx.py
+@@ -0,0 +1,171 @@
++# License: GPLv3
++
++import os
++import select
++import shutil
++import subprocess
++import sys
++import time
++import unittest
++from contextlib import ExitStack, contextmanager
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++from kitty.constants import kitten_exe, kitty_exe
++
++from .base import BaseTest
++
++
++@contextmanager
++def running_process(argv, **kwargs):
++    with subprocess.Popen(argv, **kwargs) as process:
++        try:
++            yield process
++        finally:
++            if process.poll() is None:
++                process.terminate()
++            try:
++                process.wait(timeout=5)
++            except subprocess.TimeoutExpired:
++                process.kill()
++                process.wait()
++
++
++def dbus_python():
++    for python in dict.fromkeys((shutil.which('python3'), '/usr/bin/python3')):
++        if python and os.access(python, os.X_OK):
++            probe = subprocess.run(
++                [python, '-W', 'ignore::ImportWarning', '-c', 'import dbus.service, dbus.mainloop.glib; from gi.repository import GLib'],
++                stdout=subprocess.DEVNULL,
++                stderr=subprocess.DEVNULL,
++                timeout=10,
++            )
++            if probe.returncode == 0:
++                return python
++    return None
++
++
++@unittest.skipUnless(sys.platform.startswith('linux'), 'Requires Linux X11')
++class TestFcitx(BaseTest):
++    def test_fcitx_commit_and_split_focus(self):
++        xvfb, xdotool, dbus = map(shutil.which, ('Xvfb', 'xdotool', 'dbus-daemon'))
++        python = dbus_python() if xvfb and xdotool and dbus else None
++        if not (xvfb and xdotool and dbus and python):
++            self.skipTest('Requires Xvfb, xdotool, dbus-daemon and Python with dbus and GLib bindings')
++
++        with ExitStack() as stack:
++            tmp = Path(stack.enter_context(TemporaryDirectory(prefix='kitty-fcitx-')))
++            log_path = tmp / 'processes.log'
++            log = stack.enter_context(log_path.open('wb'))
++
++            def start(argv, env=None):
++                return stack.enter_context(running_process(argv, env=env, stdout=subprocess.PIPE, stderr=log, text=True))
++
++            def ready(process, description):
++                output = process.stdout
++                if output is not None and select.select([output], [], [], 10)[0]:
++                    if line := output.readline().strip():
++                        return line
++                self.fail(f'{description} did not start.\n{log_path.read_text(errors="replace")}')
++
++            display = ready(start([xvfb, '-displayfd', '1', '-screen', '0', '1024x768x24', '-nolisten', 'tcp']), 'Xvfb')
++            address = ready(start([dbus, '--session', '--nofork', '--print-address=1']), 'D-Bus session')
++            env = dict(os.environ, DISPLAY=f':{display}', DBUS_SESSION_BUS_ADDRESS=address, XMODIFIERS='@im=fcitx', LIBGL_ALWAYS_SOFTWARE='1')
++            env.pop('GLFW_IM_MODULE', None)
++            journal = tmp / 'focus'
++            mock = Path(__file__).with_name('fcitx_mock.py')
++            self.ae(ready(start([python, '-W', 'ignore::ImportWarning', str(mock), str(journal)], env), 'Fcitx portal'), 'ready')
++
++            def pty_capture_file(path):
++                program = (
++                    'import os, sys, tty\n'
++                    'tty.setraw(0)\n'
++                    'with open(sys.argv[1], "wb", buffering=0) as capture:\n'
++                    '    while data := os.read(0, 4096):\n'
++                    '        capture.write(data)\n'
++                )
++                return [python, '-c', program, str(path)]
++
++            first, second = tmp / 'first', tmp / 'second'
++            title = 'kitty-fcitx-test'
++            control = f'unix:{tmp / "kitty.sock"}'
++            kitty = stack.enter_context(
++                running_process(
++                    [
++                        kitty_exe(),
++                        '--config',
++                        'NONE',
++                        '-o',
++                        'linux_display_server=x11',
++                        '-o',
++                        'enabled_layouts=splits',
++                        '-o',
++                        'allow_remote_control=socket-only',
++                        '--listen-on',
++                        control,
++                        '--title',
++                        title,
++                        '--debug-input',
++                        *pty_capture_file(first),
++                    ],
++                    env=env,
++                    stdout=log,
++                    stderr=log,
++                )
++            )
++
++            def wait_for(condition, description):
++                deadline = time.monotonic() + 10
++                while kitty.poll() is None and time.monotonic() < deadline:
++                    if result := condition():
++                        return result
++                    time.sleep(0.02)
++                self.fail(f'Failed waiting for {description}.\n{log_path.read_text(errors="replace")}')
++
++            def find_window():
++                result = subprocess.run([xdotool, 'search', '--onlyvisible', '--name', f'^{title}$'], env=env, capture_output=True, text=True, timeout=5)
++                return result.stdout.strip()
++
++            def keys(*args):
++                subprocess.run([xdotool, 'key', '--delay', '0', *args], env=env, check=True, timeout=5)
++
++            def focused_context():
++                if journal.exists():
++                    for line in reversed(journal.read_text().splitlines()):
++                        if line.startswith('focus '):
++                            return line.split()[1]
++                return ''
++
++            def preedit_count():
++                return log_path.read_text(errors='replace').count("updated pre-edit text: '你好'")
++
++            window_id = wait_for(find_window, 'X11 window')
++            wait_for(first.exists, 'first terminal child')
++            subprocess.run([xdotool, 'windowfocus', '--sync', window_id], env=env, check=True, timeout=5)
++            first_context = wait_for(focused_context, 'first input context')
++
++            keys('n')
++            wait_for(preedit_count, 'formatted preedit')
++            keys('space', 'Return')
++            expected = '你好\r'.encode()
++            wait_for(lambda: first.stat().st_size >= len(expected), 'Chinese commit before Return')
++            self.ae(first.read_bytes(), expected)
++
++            count = preedit_count()
++            keys('n')
++            wait_for(lambda: preedit_count() > count, 'unfinished preedit before switching panes')
++            subprocess.run(
++                [kitten_exe(), '@', '--to', control, 'launch', '--type=window', '--location=vsplit', *pty_capture_file(second)],
++                env=env,
++                check=True,
++                capture_output=True,
++                timeout=10,
++            )
++            wait_for(second.exists, 'second terminal child')
++            wait_for(lambda: (path := focused_context()) and path != first_context, 'new input context after switching panes')
++            self.assertIn(f'reset {first_context}', journal.read_text().splitlines())
++
++            keys('n', 'space', 'Return')
++            wait_for(lambda: second.stat().st_size >= len(expected), 'Chinese commit in the new pane')
++            self.ae(second.read_bytes(), expected)
++            self.ae(first.read_bytes(), expected)
+diff --git a/kitty_tests/fcitx_mock.py b/kitty_tests/fcitx_mock.py
+new file mode 100644
+index 0000000..3daed66
+--- /dev/null
++++ b/kitty_tests/fcitx_mock.py
+@@ -0,0 +1,101 @@
++# License: GPLv3
++
++import sys
++from pathlib import Path
++
++
++def main():
++    import dbus
++    import dbus.mainloop.glib
++    import dbus.service
++    from gi.repository import GLib
++
++    service = 'org.freedesktop.portal.Fcitx'
++    im_interface = 'org.fcitx.Fcitx.InputMethod1'
++    context_interface = 'org.fcitx.Fcitx.InputContext1'
++    portal_path = '/org/freedesktop/portal/inputmethod'
++    journal = Path(sys.argv[1])
++
++    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
++    bus = dbus.SessionBus()
++    name = dbus.service.BusName(service, bus=bus, do_not_queue=True)
++
++    class InputContext(dbus.service.Object):
++        def __init__(self, path):
++            super().__init__(name, path)
++            self.path = path
++            self.composing = False
++
++        def record(self, event):
++            with journal.open('a', encoding='utf-8') as f:
++                f.write(f'{event} {self.path}\n')
++
++        @dbus.service.method(context_interface, in_signature='t')
++        def SetCapability(self, capabilities):
++            pass
++
++        @dbus.service.method(context_interface, in_signature='iiii')
++        def SetCursorRect(self, left, top, width, height):
++            pass
++
++        @dbus.service.method(context_interface)
++        def FocusIn(self):
++            self.record('focus')
++
++        @dbus.service.method(context_interface)
++        def FocusOut(self):
++            if self.composing:
++                self.CommitString('未取消的预编辑')
++                self.composing = False
++
++        @dbus.service.method(context_interface)
++        def Reset(self):
++            self.record('reset')
++            if self.composing:
++                # Emulate a signal already in transit from the retired context.
++                self.CommitString('迟到的提交')
++                self.composing = False
++
++        @dbus.service.method(context_interface)
++        def DestroyIC(self):
++            self.remove_from_connection()
++
++        @dbus.service.method(context_interface, in_signature='uuubu', out_signature='b')
++        def ProcessKeyEvent(self, keysym, keycode, state, released, timestamp):
++            if not released:
++                if keysym == ord('n'):
++                    self.composing = True
++                    self.UpdateFormattedPreedit([('你', 0), ('好', 0)], len('你'.encode()))
++                    return True
++                if keysym == ord(' ') and self.composing:
++                    self.composing = False
++                    self.CommitString('你好')
++                    return True
++            return False
++
++        @dbus.service.signal(context_interface, signature='s')
++        def CommitString(self, text):
++            pass
++
++        @dbus.service.signal(context_interface, signature='a(si)i')
++        def UpdateFormattedPreedit(self, text, cursor):
++            pass
++
++    class Portal(dbus.service.Object):
++        context_id = 0
++
++        @dbus.service.method(im_interface, in_signature='a(ss)', out_signature='oay')
++        def CreateInputContext(self, properties):
++            self.context_id += 1
++            path = f'/org/freedesktop/portal/inputcontext/{self.context_id}'
++            InputContext(path)
++            return path, dbus.ByteArray(bytes(16))
++
++    portal = Portal(name, portal_path)
++    print('ready', flush=True)
++    GLib.MainLoop().run()
++    portal.remove_from_connection()
++
++
++if __name__ == '__main__':
++    main()
