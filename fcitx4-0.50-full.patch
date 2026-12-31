@@ -857,3 +857,14 @@ index 0000000..3daed66
 +
 +if __name__ == '__main__':
 +    main()
+--- a/glfw/glfw3.h
++++ b/glfw/glfw3.h
+@@ -1377,6 +1377,11 @@ typedef struct GLFWkeyevent {
+     // True if this is a synthesized event on focus change
+     bool fake_event_on_focus_change;
++    // For GLFW_IME_PREEDIT_CHANGED events: when has_ime_cursor is true,
++    // ime_cursor is the position of the cursor inside the pre-edit text,
++    // in unicode code points.
++    bool has_ime_cursor;
++    uint32_t ime_cursor;
+ } GLFWkeyevent;
